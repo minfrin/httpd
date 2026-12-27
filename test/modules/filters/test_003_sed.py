@@ -35,28 +35,34 @@ BOUNDED = ["--max-time", "30"]
 class TestSed:
 
     @pytest.fixture(autouse=True, scope='class')
-    def _class_scope(self, env):
-        self.docdir = os.path.join(env.server_dir, "htdocs", "test1")
-        self.write(env, "sed.html", DOC)
+    @classmethod
+    def _class_scope(cls, env):
+        cls.docdir = os.path.join(env.server_dir, "htdocs", "test1")
+        cls.write(env, "sed.html", DOC)
         # Same text with no newline after the last line.
-        self.write(env, "nonl.html", DOC[:-1])
-        self.write(env, "empty.html", "")
+        cls.write(env, "nonl.html", DOC[:-1])
+        cls.write(env, "empty.html", "")
         # One line per 4 KB, well past MODSED_OUTBUF_SIZE and past the 50
         # transient buckets mod_sed flushes at.
-        self.write(env, "big.html",
+        cls.write(env, "big.html",
                    "".join(f"line {i:06d} monday {'x' * 4000}\n"
                            for i in range(500)))
         # A byte from each interesting class for the l command: printable,
         # tab, DEL and three high-bit bytes.
-        self.write_bytes(env, "bytes.html", b"a\tb\x7fc\xffd\x80e\xa9f\n")
-        self.write(env, "insert.txt", "INSERTED\n")
+        cls.write_bytes(env, "bytes.html", b"a\tb\x7fc\xffd\x80e\xa9f\n")
+        cls.write(env, "insert.txt", "INSERTED\n")
         # First line has nothing for \(a*\) to capture, second has "aa".
-        self.write(env, "backref.html", "b\naab\n")
+        cls.write(env, "backref.html", "b\naab\n")
+        # For the D command shifting the pattern space to the start of
+        # linebuf (BZ 70387): each line must be longer than the one before
+        # it, or a shift happens to land exactly where the two copied
+        # ranges touch but do not overlap.
+        cls.write(env, "nd.html", "A\n" + "B" * 12 + "\n" + "C" * 25 + "\n")
         head = "".join(
             f"line {i:06d} monday ".ljust(HUGE_LINE_LEN, "y") + "\n"
             for i in range(HUGE_HEAD_LINES))
         assert len(head) == HUGE_HEAD_LEN
-        self.write(env, "huge.html", head + "z" * HUGE_TAIL_LEN + "\n")
+        cls.write(env, "huge.html", head + "z" * HUGE_TAIL_LEN + "\n")
 
     @staticmethod
     def write(env, name, text):
@@ -563,3 +569,19 @@ class TestSed:
 
     def test_filters_003_47(self, env):
         assert self.body(env, "9223372036854775807d").decode() == DOC
+
+    # --- multi-line pattern space (N, D) -----------------------------------
+
+    # N;P;D is the classic "sliding window": N appends the next line to the
+    # pattern space, P prints its first line, and D then deletes that line
+    # and restarts the cycle on what is left, without reading a new line.
+    # mod_sed copies that remainder to the start of its line buffer with
+    # memcpy(), even though the source still points into the same buffer
+    # (BZ 70387); each line of nd.html is longer than the one before it so
+    # every shift actually overlaps. The output shows the shift kept the
+    # right bytes, not just that it did not crash: the last line is never
+    # reached, since N finds no further input once it is the only one left,
+    # which this sed engine ends without printing.
+    def test_filters_003_48(self, env):
+        assert self.body(env, "N;P;D", path="/nd.html").decode() == \
+            "A\n" + "B" * 12 + "\n"
